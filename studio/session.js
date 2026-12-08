@@ -11,6 +11,13 @@ import { MACHINES, sameMachine, validateMachine } from '../press/machine.js';
 import { PageClock, settleFrame } from '../timing/window.js';
 import { RunLedger } from '../timing/ledger.js';
 
+function handoffNotice(event) {
+  const station = event.fromStation == null ? 'A station' : 'Station ' + event.fromStation;
+  return station + ' lost contact after receiving plate ' + event.job.layerId +
+    ' coordinates; handing it to another idle station for one retry using the ' +
+    event.quality + ' grade coordinates';
+}
+
 export class StudioSession extends EventTarget {
   constructor() {
     super();
@@ -25,6 +32,7 @@ export class StudioSession extends EventTarget {
     this.mode = 'worker';
     this.proof = null;
     this.pick = null;
+    this.handoffs = [];
     this.active = null;
     this.lastMessage = 'Ready to trace';
     this.serial = 0;
@@ -33,6 +41,7 @@ export class StudioSession extends EventTarget {
         this.cancel(event.detail);
         this.proof = null;
         this.pick = null;
+        this.handoffs = [];
         this.lastMessage = event.detail;
       }
       this.emit(event.type);
@@ -91,10 +100,12 @@ export class StudioSession extends EventTarget {
       mode,
       progress: new Map(plan.jobs.map(job => [job.id, { done: 0, total: job.paths }])),
       windowStart: this.clock.open(),
+      handoffs: [],
     };
     this.active = state;
     this.proof = null;
     this.pick = null;
+    this.handoffs = [];
     this.lastMessage = requested === 'auto' ? choice.reason : 'Tracing on ' + mode;
     this.emit('start');
     const onProgress = (job, done, total) => {
@@ -102,10 +113,17 @@ export class StudioSession extends EventTarget {
       state.progress.set(job.id, { done, total });
       this.emit('progress');
     };
+    const onHandoff = event => {
+      if (this.active !== state) return;
+      state.handoffs.push(event);
+      this.lastMessage = handoffNotice(event);
+      this.emit('handoff');
+    };
     try {
       await executePlan({
         document, plan, pool: this.pool, mode, signal,
         onProgress,
+        onHandoff,
         onReceipt(job, receipt) {
           assembly.accept(job, receipt);
           onProgress(job, job.paths, job.paths);
@@ -118,8 +136,16 @@ export class StudioSession extends EventTarget {
       if (!currentProof(proof, desk, this.quality)) throw cancelled('Drawing changed');
       const measurement = this.clock.close(state.windowStart);
       this.ledger.append(plan, mode, proof, measurement);
+      for (const record of state.handoffs) {
+        record.toStation = proof.traces[record.job.order]?.slot ?? null;
+      }
+      this.handoffs = state.handoffs;
       this.proof = proof;
-      this.lastMessage = 'Tracing complete';
+      this.lastMessage = state.handoffs.length
+        ? 'Tracing complete · ' + state.handoffs.length + ' plate' +
+          (state.handoffs.length === 1 ? '' : 's') +
+          ' recovered by one handoff retry on another station; completed plates were not re-traced'
+        : 'Tracing complete';
       return proof;
     } catch (error) {
       controller.abort(error.message);

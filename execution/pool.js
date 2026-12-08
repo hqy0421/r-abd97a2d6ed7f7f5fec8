@@ -36,7 +36,7 @@ export class StationPool {
     };
   }
 
-  submit(job, getPacket, signal, progress) {
+  submit(job, getPacket, signal, progress, options = {}) {
     checkSignal(signal);
     if (this.closed) throw new Error('Stations are closed');
     return new Promise((resolve, reject) => {
@@ -50,6 +50,8 @@ export class StationPool {
         queuedAt: performance.now(),
         slot: null,
         detached: false,
+        attempt: options.attempt ?? 1,
+        excludeSlots: new Set(options.excludeSlots ?? []),
       };
       entry.abort = () => {
         if (entry.slot) {
@@ -70,6 +72,21 @@ export class StationPool {
     entry.slot = null;
     if (error) entry.reject(error);
     else entry.resolve(value);
+  }
+
+  // Probe/test aid: arm a one-shot simulation of a station losing contact
+  // after it received its work message. It runs the same breakSlot path as a
+  // real worker error, so the supervised handoff is exercised end to end.
+  // With `defer`, the break is scheduled as a microtask so the whole initial
+  // dispatch burst (including the sibling plate on the other station) settles
+  // first; the retry then queues behind the still-busy sibling station.
+  injectOfflineFault(predicate, options = {}) {
+    this.faults ??= [];
+    const fault = { predicate, fired: false, defer: options.defer === true };
+    this.faults.push(fault);
+    return () => {
+      this.faults = (this.faults ?? []).filter(item => item !== fault);
+    };
   }
 
   connect(slot) {
@@ -94,26 +111,65 @@ export class StationPool {
     slot.worker = null;
     const entry = slot.active;
     slot.active = null;
-    if (entry) this.settle(entry, null, error);
+    if (entry) {
+      if (error instanceof Error) {
+        error.stationSlot = slot.index + 1;
+        error.stationFault = true;
+      }
+      this.settle(entry, null, error);
+    }
     this.dispatch();
+  }
+
+  fireFault(slot, entry) {
+    for (const fault of this.faults ?? []) {
+      if (!fault.fired && fault.predicate(entry.job, entry.attempt)) {
+        fault.fired = true;
+        const error = new Error('Station went offline');
+        if (!fault.defer) {
+          this.breakSlot(slot, error);
+          return;
+        }
+        queueMicrotask(() => {
+          if (!this.closed && slot.active === entry) this.breakSlot(slot, error);
+        });
+        return;
+      }
+    }
   }
 
   dispatch() {
     if (this.closed) return;
-    for (const slot of this.slots) {
-      if (slot.active || !this.waiting.length) continue;
-      const entry = this.waiting.shift();
-      slot.active = entry;
-      entry.slot = slot;
-      try {
-        if (!slot.worker) this.connect(slot);
-        const packet = entry.getPacket();
-        const buffers = inputTransfers(packet);
-        entry.sentAt = performance.now();
-        slot.worker.postMessage({ kind: 'work', job: entry.job, packet }, buffers);
-        entry.detached = buffers.every(buffer => buffer.byteLength === 0);
-      } catch (error) {
-        this.breakSlot(slot, error);
+    // Place queued entries FIFO, but let a supervised handoff skip the station
+    // that just went offline via entry.excludeSlots and wait for another idle
+    // slot. Each placement restarts the scan so slot state stays consistent.
+    let placed = true;
+    while (placed) {
+      placed = false;
+      for (let index = 0; index < this.waiting.length; index++) {
+        const entry = this.waiting[index];
+        const slot = this.slots.find(candidate =>
+          !candidate.active && !entry.excludeSlots.has(candidate.index));
+        if (!slot) continue;
+        this.waiting.splice(index, 1);
+        slot.active = entry;
+        entry.slot = slot;
+        try {
+          if (!slot.worker) this.connect(slot);
+          const packet = entry.getPacket();
+          const buffers = inputTransfers(packet);
+          entry.sentAt = performance.now();
+          slot.worker.postMessage(
+            { kind: 'work', job: entry.job, attempt: entry.attempt, packet },
+            buffers,
+          );
+          entry.detached = buffers.every(buffer => buffer.byteLength === 0);
+          this.fireFault(slot, entry);
+        } catch (error) {
+          this.breakSlot(slot, error);
+        }
+        placed = true;
+        break;
       }
     }
   }

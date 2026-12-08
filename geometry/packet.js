@@ -52,6 +52,36 @@ export function validatePacket(packet) {
   }
 }
 
+export function clonePacket(packet) {
+  // Independent copies of the dispatched coordinate buffers. The first dispatch
+  // transfers its buffers to a station, so a supervised retry replays these
+  // archived initial coordinates instead of re-reading the live drawing.
+  return {
+    layerId: packet.layerId,
+    ink: packet.ink,
+    paths: packet.paths.map(path => ({ ...path })),
+    coords: packet.coords.slice(),
+    stops: packet.stops.slice(),
+  };
+}
+
+export function packetDigest(packet) {
+  // Stable FNV-1a fingerprint of the exact coordinate bytes and path directory
+  // that a station was given, used to prove a handoff replays the initial work.
+  let hash = 0x811c9dc5;
+  const feedBytes = bytes => {
+    for (let i = 0; i < bytes.length; i++) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+  };
+  feedBytes(new Uint8Array(packet.coords.buffer, packet.coords.byteOffset, packet.coords.byteLength));
+  feedBytes(new Uint8Array(packet.stops.buffer, packet.stops.byteOffset, packet.stops.byteLength));
+  const directory = packet.paths.map(path => path.id + ':' + path.closed + ':' + path.width).join('|');
+  feedBytes(new TextEncoder().encode(directory));
+  return 'fnv1a-' + hash.toString(16).padStart(8, '0');
+}
+
 export function inputTransfers(packet) {
   return [packet.coords.buffer, packet.stops.buffer];
 }

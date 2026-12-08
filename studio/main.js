@@ -63,4 +63,7 @@ export function mountStudio(root) {
   return session;
 }
 
-mountStudio(document.getElementById('studio'));
+const studioSession = mountStudio(document.getElementById('studio'));
+// Read-only probe surface for the repeatable browser verification of station
+// loss and the one-shot handoff retry; the UI itself drives the same flow.
+globalThis.__workercurve = Object.freeze({ session: studioSession });

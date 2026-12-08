@@ -37,6 +37,8 @@ p { margin: 8px 0; }
 .secondary { color: var(--muted); font-size: 0.87rem; }
 .recommendation { font-weight: 700; }
 .notice { min-height: 1.4em; margin-bottom: 0; color: #573829; }
+.handoff-line { margin: 4px 0 0; font-size: 0.85rem; color: #8a4b2f; }
+.handoff-line:empty { display: none; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 7px 0; }
 .field { display: grid; gap: 3px; margin: 8px 0; font-size: 0.88rem; }
 .field span { color: var(--muted); }

@@ -22,6 +22,15 @@ On other shells, use `npm` in place of `npm.cmd`.
   **Press** grade. Click the crossing on the sheet to pick the upper plate.
   Raise the lower plate or move it, then trace again. A changed drawing needs a
   new proof before it can be cut.
+- If a module station loses contact after receiving a plate's coordinates, the
+  whole sheet no longer aborts: the missing plate is handed to another idle
+  station for exactly one retry. The retry replays the archived initial
+  coordinates and the originally planned grade (Draft 4, Press 16 or Loupe 40
+  samples per span); plates already traced are not re-proofed. A late reply
+  from the lost station is ignored by the board and the ticket, which adopt
+  only the successor result. If the official drawing is revised after the
+  handoff starts, the recovered proof is stale against the current revision and
+  the ticket gate stays closed until the current drawing is traced again.
 - With a press-grade proof, choose **Issue cutting ticket**. Drag the machine
   clock or simulate the cut to inspect motion. Download the traveller (machine
   settings and plate order) or a JSON contour file. Cut tickets model work on a
@@ -44,11 +53,14 @@ npm.cmd run test:browser
 The browser command builds production assets, serves them on a free loopback
 port, and runs the installed Chromium headlessly. It uses the standard Windows
 Chrome or Edge location by default. Set `WORKERCURVE_CHROMIUM` to a different
-local executable. The repeatable probe writes real browser and loopback request
+local executable (on a sandboxed Linux host point it at a wrapper that passes
+`--no-sandbox`). The repeatable probe writes real browser and loopback request
 evidence to `.local/browser-evidence.json`. It checks split requests, owned
-buffers, cancellation and the cutting queue. It defaults to Chromium's 4×
-renderer CPU throttling to make long tasks visible across hosts. Set
-`WORKERCURVE_TEST_CPU_RATE=1` for an unthrottled run. Timing values vary by host.
+buffers, cancellation, the cutting queue, ticket immutability, and an injected
+station loss that exercises the one-shot handoff retry with the initial
+coordinates and grade. It defaults to Chromium's 4× renderer CPU throttling to
+make long tasks visible across hosts. Set `WORKERCURVE_TEST_CPU_RATE=1` for an
+unthrottled run. Timing values vary by host.
 
 `studio/main.js` is the page entry, `studio/session.js` owns the live drawing
 operation, and `execution/worker.js` is the module worker entry. The build

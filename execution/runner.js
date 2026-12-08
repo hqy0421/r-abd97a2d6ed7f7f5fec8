@@ -1,6 +1,7 @@
 import { findLayer } from '../artwork/document.js';
 import { encodePlate } from '../geometry/packet.js';
 import { identity, checkSignal } from './plan.js';
+import { runJobsWithHandoff, HANDOFF_RETRY_LIMIT } from './recovery.js';
 
 let mainKernel;
 
@@ -42,20 +43,22 @@ async function onPage(job, layer, signal) {
 }
 
 export async function executePlan(options) {
-  const { document, plan, pool, mode, signal, onProgress, onReceipt } = options;
+  const {
+    document, plan, pool, mode, signal,
+    onProgress, onReceipt, onHandoff, handoffRetries,
+  } = options;
   checkSignal(signal);
   if (mode === 'worker') {
-    await Promise.all(plan.jobs.map(async job => {
-      const layer = findLayer(document, job.layerId);
-      const receipt = await pool.submit(
-        job,
-        () => encodePlate(layer),
-        signal,
-        (done, total) => onProgress(job, done, total),
-      );
-      checkSignal(signal);
-      onReceipt(job, receipt);
-    }));
+    await runJobsWithHandoff({
+      document,
+      plan,
+      pool,
+      signal,
+      onProgress,
+      onReceipt,
+      onHandoff,
+      retryLimit: handoffRetries ?? HANDOFF_RETRY_LIMIT,
+    });
     return;
   }
   if (mode !== 'main') throw new RangeError('Unknown execution lane');

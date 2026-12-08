@@ -208,6 +208,141 @@ try {
   assert.equal(await gate(), false);
   assert.match(await page.locator('#cut-gate').textContent(), /crosses the top trim boundary/);
   actualEvidence.release.trimViolationBlocked = true;
+
+  // Recovery e2e with real module workers. Reset to the pristine register
+  // sheet at press grade on the worker lane, then arm a one-shot station-loss
+  // fault on the ochre plate. The deferred break runs after both plates have
+  // been placed on the two stations, matching a station going offline right
+  // after it received its coordinates.
+  await page.evaluate(() => {
+    const session = globalThis.__workercurve.session;
+    session.sample('register');
+    session.pool.injectOfflineFault(job => job.layerId === 'ochre', { defer: true });
+  });
+  const beforeRecovery = await page.evaluate(() => ({
+    poolSlots: globalThis.__workercurve.session.pool.status().slots.map(slot => ({
+      number: slot.number,
+      completed: slot.completed,
+      started: slot.started,
+    })),
+  }));
+  await page.locator('#trace-drawing').click();
+  await page.waitForFunction(
+    () => /recovered by one handoff retry/.test(document.getElementById('studio-notice').textContent),
+    null,
+    { timeout: 30000 },
+  );
+
+  const recovery = await page.evaluate(() => {
+    const session = globalThis.__workercurve.session;
+    const proof = session.proof;
+    const row = session.ledger.latest();
+    return {
+      notice: document.getElementById('studio-notice').textContent,
+      handoffLine: document.getElementById('handoff-status').textContent,
+      handoffs: session.handoffs.map(record => ({
+        layerId: record.job.layerId,
+        fromStation: record.fromStation,
+        toStation: record.toStation,
+        attempt: record.attempt,
+        quality: record.quality,
+        digest: record.coordinateDigest,
+      })),
+      plates: proof ? proof.plates.map(plate => plate.layerId) : null,
+      traceSlots: proof ? proof.traces.map(trace => trace.slot) : null,
+      firstSampleX: proof ? proof.plates[0].samples[0] : null,
+      poolSlots: session.pool.status().slots.map(slot => ({
+        number: slot.number,
+        completed: slot.completed,
+        started: slot.started,
+      })),
+      ledgerSlots: row ? row.stations.slots.map(slot => ({ slot: slot.slot, plates: slot.plates })) : null,
+      workerReplies: row ? row.stations.workerReplies : null,
+    };
+  });
+  assert.equal(recovery.handoffs.length, 1, 'exactly one handoff retry');
+  assert.deepEqual(recovery.handoffs[0], {
+    layerId: 'ochre',
+    fromStation: 1,
+    toStation: 2,
+    attempt: 2,
+    quality: 'press',
+    digest: recovery.handoffs[0].digest,
+  });
+  assert.match(recovery.handoffs[0].digest, /^fnv1a-[0-9a-f]{8}$/);
+  assert.deepEqual(recovery.plates, ['ochre', 'lake']);
+  assert.equal(recovery.firstSampleX, 18, 'successor result keeps the initial ochre coordinate');
+  assert.deepEqual(recovery.traceSlots, [2, 2],
+    'both adopted traces are credited to the replacement station');
+  // The pool is shared by every earlier scenario in this page, so its
+  // completion counters are cumulative; compare the recovery run's delta.
+  const beforeSlots = Object.fromEntries(beforeRecovery.poolSlots.map(slot => [slot.number, slot]));
+  const afterSlots = Object.fromEntries(recovery.poolSlots.map(slot => [slot.number, slot]));
+  assert.equal(afterSlots[1].completed - beforeSlots[1].completed, 0,
+    'the faulted station never completes the lost ochre attempt');
+  assert.equal(afterSlots[1].started, false, 'the faulted station worker is torn down');
+  assert.equal(afterSlots[2].completed - beforeSlots[2].completed, 2,
+    'the replacement station traces the sibling plate and the ochre retry');
+  assert.equal(afterSlots[2].started, true);
+  const poolSlotDeltas = recovery.poolSlots.map(slot => ({
+    number: slot.number,
+    completedDelta: slot.completed - beforeSlots[slot.number].completed,
+    startedAfterFault: slot.started,
+  }));
+  assert.deepEqual(recovery.ledgerSlots, [{ slot: 2, plates: 2 }]);
+  assert.equal(recovery.workerReplies, 2);
+  assert.equal(
+    recovery.handoffLine,
+    'Plate ochre: station 1 lost contact — one retry on station 2 using the initial press coordinates',
+  );
+  assert.match(recovery.notice, /1 plate recovered by one handoff retry/);
+  assert.equal(await gate(), true, 'the recovered proof opens the ticket gate');
+
+  // The recovered proof issues the next ticket (#4: #1-#3 were issued above
+  // and #3 was cleared). Its contours carry the initial coordinates.
+  await page.locator('#issue-ticket').click();
+  await waitNotice('Issued cutting ticket 4');
+  const recoveryTicket = await download('Download contours', 'recovery-ticket');
+  assert.equal(recoveryTicket.ticket, 4);
+  assert.equal(recoveryTicket.grade, 'press');
+  assert.deepEqual(recoveryTicket.cuts.map(cut => cut.plate), ['ochre', 'lake']);
+  assert.equal(recoveryTicket.cuts[0].points[0][0], 18);
+
+  // R6 through the real UI: editing the official artwork after the recovered
+  // run invalidates the old proof, so the gate closes and no new ticket can
+  // be issued for the old toolpath. Ticket #4 already issued stays byte-equal.
+  await page.locator('[data-plate-id="ochre"]').click();
+  await page.getByLabel('Nudge step (mm)', { exact: true }).fill('1');
+  await page.getByRole('button', { name: '→', exact: true }).click();
+  await page.waitForFunction(() => {
+    const gateText = document.getElementById('cut-gate').textContent;
+    return /Trace the current drawing/.test(gateText) &&
+      document.getElementById('issue-ticket').disabled;
+  });
+  assert.equal(await gate(), false);
+  const recoveryTicketAfterEdit = await download('Download contours', 'recovery-ticket-after-edit');
+  assert.deepEqual(recoveryTicketAfterEdit, recoveryTicket,
+    'the issued recovery ticket is immutable after the artwork revision');
+
+  actualEvidence.recovery = {
+    scenario: 'station loss after coordinate receipt; one handoff retry on the other station',
+    handoffs: recovery.handoffs,
+    handoffLine: recovery.handoffLine,
+    proofPlates: recovery.plates,
+    firstSampleX: recovery.firstSampleX,
+    traceSlots: recovery.traceSlots,
+    poolSlotsBefore: beforeRecovery.poolSlots,
+    poolSlotsAfter: recovery.poolSlots,
+    poolSlotDeltas,
+    ledgerSlots: recovery.ledgerSlots,
+    workerReplies: recovery.workerReplies,
+    ticketNumber: recoveryTicket.ticket,
+    ticketPlates: recoveryTicket.cuts.map(cut => cut.plate),
+    ticketFirstX: recoveryTicket.cuts[0].points[0][0],
+    gateClosedAfterArtworkEdit: true,
+    issuedTicketImmutableAfterEdit: true,
+  };
+
   assert.deepEqual(pageErrors, []);
   const result = {
     browser: await page.evaluate(() => navigator.userAgent),
@@ -228,7 +363,7 @@ try {
   };
   const target = process.argv[2] ? resolve(process.argv[2]) : join(out, 'browser-evidence.json');
   await writeFile(target, JSON.stringify(result, null, 2) + '\n');
-  console.log('PASS Chromium: split requests, two Worker realms, transfer, cancellation, release and ticket immutability');
+  console.log('PASS Chromium: split requests, two Worker realms, transfer, cancellation, release, ticket immutability and one-shot station handoff recovery');
   for (const row of [worker, warmWorker, main]) {
     const m = row.measurement;
     console.log(row.mode, m.wallMs.toFixed(1) + ' ms',

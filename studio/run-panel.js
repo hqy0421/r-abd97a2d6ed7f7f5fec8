@@ -68,6 +68,8 @@ export class RunPanel {
     this.traceState = tag('p', '', 'secondary');
     this.traceProgress = tag('progress');
     this.traceProgress.setAttribute('aria-label', 'Paths traced');
+    this.handoffLine = tag('p', '', 'handoff-line');
+    this.handoffLine.id = 'handoff-status';
     this.compare = button('Trace both lanes', this.guard(() => this.traceBoth()));
     this.sequence = null;
     this.batchLabel = tag('p', '', 'secondary');
@@ -85,7 +87,7 @@ export class RunPanel {
     this.root.append(
       group(
         'Tracing bench', field('Execution lane', this.mode), field('Sampling grade', this.quality),
-        line(this.trace, this.cancel), this.traceProgress, this.traceState,
+        line(this.trace, this.cancel), this.traceProgress, this.traceState, this.handoffLine,
       ),
       group(
         'Lane comparison', line(this.compare, this.export), this.batchLabel,
@@ -117,6 +119,21 @@ export class RunPanel {
     }
   }
 
+  handoffText(record) {
+    const plate = record.job?.layerId ?? 'plate';
+    const from = record.fromStation == null ? 'a station' : 'station ' + record.fromStation;
+    const target = record.toStation == null
+      ? 'another idle station'
+      : 'station ' + record.toStation;
+    return 'Plate ' + plate + ': ' + from + ' lost contact — one retry on ' + target +
+      ' using the initial ' + record.quality + ' coordinates';
+  }
+
+  paintHandoffs(state) {
+    const records = state ? state.handoffs : this.session.handoffs;
+    this.handoffLine.textContent = records.map(record => this.handoffText(record)).join(' ');
+  }
+
   paintStatus() {
     const state = this.session.active;
     const { queued, slots } = this.session.pool.status();
@@ -125,6 +142,7 @@ export class RunPanel {
     this.compare.disabled = Boolean(state) || Boolean(this.sequence);
     this.batchLabel.textContent = this.sequence ?? '';
     this.export.disabled = !this.session.ledger.latest();
+    this.paintHandoffs(state);
     if (!state) {
       this.traceProgress.hidden = true;
       this.traceState.textContent = slots.filter(slot => slot.started).length + ' workers available';
